@@ -34,6 +34,10 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageGrab  # noqa: F401
 
+#: 抓屏、抓窗口、认控件那一套 Windows 专属的东西（PrintWindow / EnumWindows / UIA）；
+#: Linux 上只做整屏抓取（mss），窗口档给明确说明。
+IS_WIN = sys.platform.startswith("win")
+
 
 class logger:
     """AstrBot 的 logger 垫片：原文里 logger.info(...) 全是 %-格式，照原样能用。"""
@@ -81,6 +85,8 @@ _TARGET = "screen"
 _WIN_SCREEN = None       # 窗口模式下用来夹边界的屏尺寸
 #: 显示器坐标没校准好时的说明；空串表示没这回事。写进回执，不静默。
 _CALIB_NOTE = ""
+#: Linux 上窗口档退成整屏时留的说明；空串表示没这回事。
+_LINUX_TARGET_NOTE = ""
 _WIN_FALLBACK = False    # 窗口没抓到、退回整屏时为 True，写进说明
 _SHOT_FALLBACK = False   # 只记录最近一帧是否退回整屏
 #: 抓不到指定窗口时，允不允许悄悄换成一整屏。默认 False：
@@ -183,7 +189,7 @@ def _grid(img: "Image.Image", step: int = 0,
         draw.line([(0, y), (w, y)], fill=(255, 90, 90, 105), width=1)
 
     font = None
-    for name in ("arialbd.ttf", "arial.ttf", "seguisb.ttf"):
+    for name in ("arialbd.ttf", "arial.ttf", "seguisb.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
         try:
             font = ImageFont.truetype(name, 15)
             break
@@ -238,6 +244,71 @@ def _app_miss_reason() -> str:
         return ("匹配到 %d 个，其中 %d 个没响应、其余最小化了"
                 % (_APP_MATCHES, _APP_HUNG))
     return "匹配到 %d 个，但都抓不到（最小化了，或者尺寸太小）" % _APP_MATCHES
+
+
+def _grab_screen(bbox=None, all_screens: bool = False) -> Image.Image:
+    """抓一次屏，出 PIL 图。
+
+    Windows 走 ImageGrab；其余（Linux）走 mss——WSLg / X11 下 Pillow 的 ImageGrab
+    抓整屏会报 X get_image failed，mss 原样能用。bbox 是虚拟桌面坐标的 (l, t, r, b)。
+    """
+    if IS_WIN:
+        if bbox:
+            return ImageGrab.grab(bbox=tuple(bbox))
+        if all_screens:
+            return ImageGrab.grab(all_screens=True)
+        return ImageGrab.grab()
+    import importlib
+
+    mss = importlib.import_module("mss")
+    ctx_cls = getattr(mss, "MSS", None) or mss.mss
+    with ctx_cls() as sct:
+        if bbox:
+            l, t, r, b = (int(v) for v in bbox)
+            mon = {"left": l, "top": t, "width": max(1, r - l), "height": max(1, b - t)}
+        elif all_screens:
+            mon = sct.monitors[0]
+        elif len(sct.monitors) > 1:
+            mon = sct.monitors[1]
+        else:
+            mon = sct.monitors[0]
+        shot = sct.grab(mon)
+        return Image.frombytes("RGB", (shot.width, shot.height), shot.bgra, "raw", "BGRX")
+
+
+def _linux_monitors() -> list[dict]:
+    """Linux 上列显示器：问 mss 要（X11 下是 xrandr 那一套）。拿不到就空表，按整块抓。"""
+    try:
+        import importlib
+
+        mss = importlib.import_module("mss")
+        ctx_cls = getattr(mss, "MSS", None) or mss.mss
+        with ctx_cls() as sct:
+            lst = list(sct.monitors)[1:]
+        if not lst:
+            return []
+        found: list[dict] = []
+        for m in lst:
+            left = int(m.get("left", 0) or 0)
+            top = int(m.get("top", 0) or 0)
+            found.append({
+                "device": str(m.get("output") or ""),
+                "left": left, "top": top,
+                "right": left + int(m.get("width", 0) or 0),
+                "bottom": top + int(m.get("height", 0) or 0),
+                "primary": bool(m.get("is_primary")),
+            })
+        if not any(m["primary"] for m in found):
+            found[0]["primary"] = True
+        found.sort(key=lambda m: (not m["primary"], m["left"], m["top"]))
+        for i, m in enumerate(found, 1):
+            m["n"] = i
+            m["w"] = m["right"] - m["left"]
+            m["h"] = m["bottom"] - m["top"]
+        return found
+    except Exception as exc:
+        logger.warning("[see_now] 列显示器失败（linux）：%s", exc)
+        return []
 
 
 def _shot() -> tuple[Image.Image, np.ndarray]:
@@ -297,14 +368,14 @@ def _shot() -> tuple[Image.Image, np.ndarray]:
             _WIN_FALLBACK = True
     _SHOT_FALLBACK = _TARGET in ("window", "app")
     if not rects:
-        img = ImageGrab.grab()
+        img = _grab_screen()
         _SHOT_ORIGIN[0], _SHOT_ORIGIN[1] = 0, 0
     elif len(rects) == 1:
         m = rects[0]
-        img = ImageGrab.grab(bbox=(m["left"], m["top"], m["right"], m["bottom"]))
+        img = _grab_screen(bbox=(m["left"], m["top"], m["right"], m["bottom"]))
         _SHOT_ORIGIN[0], _SHOT_ORIGIN[1] = m["left"], m["top"]
     else:
-        img = ImageGrab.grab(all_screens=True)
+        img = _grab_screen(all_screens=True)
         vx = min(m["left"] for m in (_ALL_MONS or rects))
         vy = min(m["top"] for m in (_ALL_MONS or rects))
         _SHOT_ORIGIN[0], _SHOT_ORIGIN[1] = vx, vy
@@ -487,7 +558,7 @@ def _fit_crop(crop: "Image.Image", max_w: int, max_h: int) -> "Image.Image":
 
 
 def _pack_font(size: int = 13):
-    for name in ("arialbd.ttf", "arial.ttf", "seguisb.ttf"):
+    for name in ("arialbd.ttf", "arial.ttf", "seguisb.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
         try:
             return ImageFont.truetype(name, size)
         except Exception:
@@ -662,7 +733,7 @@ def _monitors() -> list[dict]:
     而 ImageGrab 抓的是物理像素，所以要乘一次缩放比（跟取窗口框是同一个坑）。
     """
     if not sys.platform.startswith("win"):
-        return []
+        return _linux_monitors()
     try:
         import ctypes
 
@@ -1455,6 +1526,8 @@ def _text_layer(png: str, timeout: float = 8.0, hwnd: int = 0,
     两条腿都借自 Windows 自己：UI Automation 报控件树，Media.Ocr 抠字。
     比起把图递过去让它猜，这一步只是把「猜」换成「问」。
     """
+    if not IS_WIN:
+        return {"ok": False, "error": "文字层（读控件 + 系统 OCR）只在 Windows 上有；Linux 上请关掉「认字」这一项，只看图。"}
     import subprocess
 
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pack_screen.ps1")
@@ -1820,17 +1893,27 @@ def _blocked_payload(reason: str, t0: float) -> dict:
 
 def run_once(cfg: dict) -> dict:
     """抓一段 → 留帧 → 装箱 / 裁变化区 → 可选认字 → 返回一份 JSON 用的字典。"""
-    global _TARGET, _DIFF_LEVEL, _WIN_FALLBACK, _WIN_SCREEN, _CALIB_NOTE
+    global _TARGET, _DIFF_LEVEL, _WIN_FALLBACK, _WIN_SCREEN, _CALIB_NOTE, _LINUX_TARGET_NOTE
     global _APP_SPEC, _APP_FALLBACK, _APP_HIT, _APP_MATCHES, _APP_HUNG
     global _FALLBACK_ON_MISS
     # 先清再列屏：_monitors 里就是写这条说明的地方，清在它后面等于当场抹掉。
     _CALIB_NOTE = ""
+    _LINUX_TARGET_NOTE = ""
     picked = _set_monitors(str(cfg.get("monitors") or "").strip())
     _TARGET = str(cfg.get("target") or "screen").strip().lower()
     if _TARGET not in ("screen", "window", "app"):
         _TARGET = "screen"
     _APP_SPEC = str(cfg.get("app") or "").strip().lower()
     _FALLBACK_ON_MISS = bool(cfg.get("fallback_on_miss"))
+    if _TARGET in ("window", "app") and not IS_WIN:
+        # 抓窗口/认应用是 Windows 的 PrintWindow + EnumWindows 那一套，Linux 上没有对应物。
+        # 不悄悄换整屏：跟 Windows 上抓不到窗口一个规矩——看「抓不到就退回整屏」开没开。
+        if not _FALLBACK_ON_MISS:
+            return _blocked_payload(
+                "Linux 上只支持 target=screen（抓整屏）；只抓窗口/应用靠的是 Windows 的 PrintWindow。"
+                "把 target 改成 screen 再抓，或打开「抓不到就退回整屏」。", time.time())
+        _TARGET = "screen"
+        _LINUX_TARGET_NOTE = "Linux 上暂不支持只抓窗口/应用，这次按整屏抓。"
     _APP_FALLBACK = False
     _APP_HIT = None
     _APP_MATCHES = 0
@@ -2147,6 +2230,8 @@ def run_once(cfg: dict) -> dict:
     if _CALIB_NOTE:
         payload["calibration"] = _CALIB_NOTE
         payload["note"] += " " + _CALIB_NOTE
+    if _LINUX_TARGET_NOTE:
+        payload["note"] += " " + _LINUX_TARGET_NOTE
 
     _save_last(shot_dir, payload)
     logger.info("[see_now] %s 抓 %d 留 %d", name, shots, len(frames))

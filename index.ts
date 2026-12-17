@@ -4,7 +4,7 @@
  * 只把 AstrBot 插件壳换成了命令行）。这边只管三件事：
  *   拉起边车、读回 JSON、把拼好的图交给识图模型说一遍。
  *
- * 识图分两级：一级默认交给对话模型（跟随当前会话，或指定某一个），
+ * 识图分四级：一级默认交给对话模型（跟随当前会话，或指定某一个），
  * 二级默认走本地 Ollama。一级报错、超时或模型不支持图片时，自动换二级再试一次。
  *
  * 与 eyes 的区别：eyes 只看当前一帧；这里抓一段，只为「画面变了」的帧付 token。
@@ -84,6 +84,9 @@ const DEFAULTS = {
   vision_primary: "chat",
   /** 二级备用：一级报错、超时或不支持图片时换它。none = 不备用。 */
   vision_backup: "ollama",
+  /** 三级、四级：再往下兜。none = 不参与。 */
+  vision_third: "none",
+  vision_fourth: "none",
   /** 本地 Ollama 里的视觉模型名，也是对话模型看不了图时的退路。 */
   ollama_model: "qwen3-vl:4b",
   ollama: "http://127.0.0.1:11434",
@@ -147,7 +150,8 @@ function resolvePython(cfgPath: string): string {
   const envPath = String(process.env.WHALELIFE_PEEK_PYTHON ?? "").trim();
   if (envPath && existsSync(envPath)) return envPath;
   if (envPath) console.warn(`[peek] WHALELIFE_PEEK_PYTHON 指向的文件不存在：${envPath}`);
-  return "python";
+  // Linux 上默认只有 python3（ubuntu/debian 都不带 python 这个名）
+  return process.platform === "win32" ? "python" : "python3";
 }
 
 /** 跑一次边车，把 stdout 的那一行 JSON 解出来。 */
@@ -306,6 +310,8 @@ export function buildChain(
   const tiers: Array<[string, unknown]> = [
     ["一级", cfg.vision_primary],
     ["二级", cfg.vision_backup],
+    ["三级", cfg.vision_third],
+    ["四级", cfg.vision_fourth],
   ];
   for (const [tier, raw] of tiers) {
     const target = parseTarget(raw);
@@ -445,7 +451,7 @@ async function describeOllama(cfg: Config, model: string, file: string, question
   }
 }
 
-/** 识图总入口：一级不行换二级，两级都不成才把两边的原因一起报出来。 */
+/** 识图总入口：按链从上往下试，整条走完才把各档的原因一起报出来。 */
 async function describe(
   ctx: Context,
   cfg: Config,
@@ -454,7 +460,7 @@ async function describe(
   question: string,
 ): Promise<{ text: string; by: string; note?: string }> {
   const chain = buildChain(ctx, cfg, session);
-  if (!chain.length) throw new Error("一级和二级都没落上，没有可用的识图模型");
+  if (!chain.length) throw new Error("四级都没落上，没有可用的识图模型");
   const tried: string[] = [];
   for (const leg of chain) {
     try {
@@ -490,7 +496,9 @@ function normalizeSaved(raw: any): any {
 
 /** 本地视觉那一档在用吗。旧版去读宿主 plugins.json 判断 eyes 开没开，那是别人的私有配置，不读了。 */
 function localVisionOn(cfg: Config): boolean {
-  return String(cfg.vision_primary) === "ollama" || String(cfg.vision_backup) === "ollama";
+  return ["vision_primary", "vision_backup", "vision_third", "vision_fourth"].some(
+    (key) => String((cfg as any)[key] ?? "") === "ollama",
+  );
 }
 
 export async function apply(ctx: Context) {
@@ -744,7 +752,11 @@ export async function apply(ctx: Context) {
           ok = false;
           lines.push(`[×] Python：${py} 调不动 —— ${out.error?.message ?? String(out.stderr ?? "").trim() ?? ("退出码 " + out.status)}`);
           // 后面那条依赖检查没有意义，python 都起不来
-          lines.push("    装一个 Python 3，或在插件设置里填解释器的完整路径（python 字段）；Windows 商店那个 python 别名不算。");
+          lines.push(
+            process.platform === "win32"
+              ? "    装一个 Python 3，或在插件设置里填解释器的完整路径（python 字段）；Windows 商店那个 python 别名不算。"
+              : "    装一个 Python 3，或在插件设置里填解释器的完整路径（python 字段）。",
+          );
         } else {
           pyOk = true;
           lines.push(`[✓] Python ${String(out.stdout ?? "").trim()}：${py}`);
@@ -759,16 +771,20 @@ export async function apply(ctx: Context) {
       if (existsSync(script)) lines.push(`[✓] 边车脚本：${script}`);
       else { ok = false; lines.push(`[×] 边车脚本不在：${script}`); }
 
-      // 2b. 依赖：Pillow 抓图、numpy 算差分（python 起不来就不查，免得同一条错报两遍）
+      // 2b. 依赖：Pillow 抓图、numpy 算差分；Linux 上还要 mss 抓屏（python 起不来就不查，免得同一条错报两遍）
       if (pyOk) try {
-        const dep = spawnSync(py, ["-c", "import PIL, numpy; print(PIL.__version__, numpy.__version__)"], {
+        const needMss = process.platform !== "win32";
+        const depCode = needMss
+          ? "import PIL, numpy, mss; print(PIL.__version__, numpy.__version__, mss.__version__)"
+          : "import PIL, numpy; print(PIL.__version__, numpy.__version__)";
+        const dep = spawnSync(py, ["-c", depCode], {
           timeout: 20000,
           encoding: "utf8",
         });
         if (dep.error || dep.status !== 0) {
           ok = false;
           const why = String(dep.stderr ?? "").trim().split(/\r?\n/).slice(-1)[0] || dep.error?.message || ("退出码 " + dep.status);
-          lines.push(`[×] 缺依赖 Pillow / numpy —— ${why}`);
+          lines.push(needMss ? `[×] 缺依赖 Pillow / numpy / mss —— ${why}` : `[×] 缺依赖 Pillow / numpy —— ${why}`);
           lines.push("    在插件的 see_now_sidecar.py 所在目录跑一句：pip install -r requirements.txt");
         } else {
           lines.push(`[✓] 依赖：Pillow ${String(dep.stdout ?? "").trim()}`);
@@ -778,7 +794,7 @@ export async function apply(ctx: Context) {
         lines.push(`[×] 依赖检查没跑成 —— ${error?.message ?? error}`);
       }
 
-      // 3. 识图这两级各落到谁身上
+      // 3. 识图这几级各落到谁身上
       const chain = buildChain(ctx, cur, null);
       if (!chain.length) {
         ok = false;

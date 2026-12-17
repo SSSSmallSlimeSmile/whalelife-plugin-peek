@@ -9,7 +9,7 @@ const FIELDS = {
   python: {
     kind: "line",
     label: "Python 解释器",
-    hint: "要带 numpy 和 Pillow 的那个 python。留空则依次找环境变量 WHALELIFE_PEEK_PYTHON、PATH 里的 python。Windows 上 PATH 里的 python 常是应用商店的占位符，一跑就报「边车没跑成」，那时把完整路径填进来。",
+    hint: "要带 numpy 和 Pillow 的那个 python。留空则依次找环境变量 WHALELIFE_PEEK_PYTHON、PATH 里的 python（Linux 是 python3）。Windows 上 PATH 里的 python 常是应用商店的占位符，一跑就报「边车没跑成」，那时把完整路径填进来。",
   },
   seconds: {
     kind: "number", min: 2, max: 60,
@@ -159,6 +159,28 @@ const FIELDS = {
     label: "二级：一级不行时换谁",
     hint: "一级报错、超时、或者那个模型不支持图片时，自动换这一级再试一次。选了本地那一档要先看下面两项显存设置；显存不够会当场说明，不会硬加载。",
   },
+  vision_third: {
+    kind: "select",
+    dynamic: "chat",
+    lead: [
+      { value: "none", label: "不参与" },
+      { value: "chat", label: "跟随当前会话模型" },
+    ],
+    tail: [{ value: "ollama", label: "本地 Ollama（用下面那个模型名）" }],
+    label: "三级：再不行换谁",
+    hint: "二级也没成时往下试。前三级都是云端就不占显存；本地那一档放在最后，显存不够会当场说明、不会硬加载。",
+  },
+  vision_fourth: {
+    kind: "select",
+    dynamic: "chat",
+    lead: [
+      { value: "none", label: "不参与" },
+      { value: "chat", label: "跟随当前会话模型" },
+    ],
+    tail: [{ value: "ollama", label: "本地 Ollama（用下面那个模型名）" }],
+    label: "四级：最后一道",
+    hint: "整条链全部走完才算失败。通常留空或者放本地，别两档填同一个模型。",
+  },
   ollama_model: {
     kind: "line",
     label: "本地 Ollama 的模型名",
@@ -294,8 +316,8 @@ const GROUPS: GroupSpec[] = [
   {
     id: "vision",
     title: "识图模型",
-    desc: "图片交给谁看。一级不行会自动换二级，两级都不行才是报错。最后四项只管本地 Ollama 那一档——不走本地就一直是灰的，不用管。",
-    keys: ["vision_primary", "vision_backup", "vision_max_tokens", "vision_no_think", "vision_prompt", "vision_timeout_ms", "ollama_model", "ollama", "vram_guard", "need_vram_mb"],
+    desc: "图片交给谁看。一级不行往下换，四级都试过才算失败。最后四项只管本地 Ollama 那一档——不走本地就一直是灰的，不用管。",
+    keys: ["vision_primary", "vision_backup", "vision_third", "vision_fourth", "vision_max_tokens", "vision_no_think", "vision_prompt", "vision_timeout_ms", "ollama_model", "ollama", "vram_guard", "need_vram_mb"],
   },
 ];
 

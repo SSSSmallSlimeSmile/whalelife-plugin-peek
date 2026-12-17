@@ -1,6 +1,6 @@
+﻿*.bak*
+config.json.wrongplace-bak
+__pycache__/
 data/
 shots/
-__pycache__/
-*.pyc
 .tmp/
-.tmp-*.json
