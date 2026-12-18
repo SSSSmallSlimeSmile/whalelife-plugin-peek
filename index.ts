@@ -12,7 +12,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { readFile, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBody, renderPage, sanitize } from "./ui.ts";
@@ -498,6 +498,10 @@ const GIF_PROMPT =
   "说清楚：这张图是什么、画面有没有在动、动的是哪一处、图里有什么文字或人物或物件。" +
   "只写图上能看出来的。看不清、拿不准的写「看不清」，不要补全，不要编。不超过 250 字。";
 
+const STILL_PROMPT =
+  "这是一张图片（不是动图）。说清楚：图里有什么、有没有文字或人物或物件，图上若有字就照抄。" +
+  "只写图上能看出来的。看不清、拿不准的写「看不清」，不要补全，不要编。不超过 250 字。";
+
 /** 跑一次动图边车：抽帧 + 拼图，读回它那一行 JSON。 */
 function runGifSidecar(cfg: Config, file: string, maxFrames: number, maxWidth: number): Promise<GifResult> {
   const args = [
@@ -611,6 +615,9 @@ export async function apply(ctx: Context) {
   }
   if (!existsSync(resolve(cfg.script))) {
     ctx.logger.warn(`看屏边车不在：${cfg.script}`);
+  }
+  if (!existsSync(resolve(cfg.gif_script))) {
+    ctx.logger.warn(`动图边车不在：${cfg.gif_script}`);
   }
   if (localVisionOn(cfg)) {
     ctx.logger.warn(
@@ -827,11 +834,26 @@ export async function apply(ctx: Context) {
     danger: cfg.tool_permission === "safe" ? "safe" : "ask",
     run: async (args: any, session: any) => {
       const cur = await readConfig();
-      const file = String(args?.path ?? "").trim();
-      if (!file) return "错误：没给 path（本地图片的完整路径）";
+      const rawPath = String(args?.path ?? "").trim();
+      if (!rawPath) return "错误：没给 path（本地图片的完整路径）";
+      // 边车 cwd 是插件目录，这里先解析成绝对路径：相对路径在两边各按各的 cwd 算会对不上
+      const file = resolve(rawPath);
       if (!existsSync(file)) return `错误：找不到这个文件：${file}`;
-      const maxFrames = Math.max(1, Math.min(12, Number(args?.max_frames ?? 5) || 5));
-      const maxWidth = Math.max(400, Math.min(4096, Number(args?.max_width ?? cur.max_width) || cur.max_width));
+      try {
+        if (!statSync(file).isFile()) return `错误：这个路径不是文件：${file}`;
+      } catch (error: any) {
+        return `错误：读不了这个文件：${error?.message ?? error}`;
+      }
+      // 取整：小数会原样传给 python 的 int 参数，argparse 直接报错退出。
+      // 兜底成有限数：配置被手改成非数字时 Number 得 NaN，原样传下去 python 一样报错。
+      const clampInt = (v: unknown, fallback: unknown, lo: number, hi: number, last: number): number => {
+        let n = Math.trunc(Number(v));
+        if (!Number.isFinite(n) || n <= 0) n = Math.trunc(Number(fallback));
+        if (!Number.isFinite(n) || n <= 0) n = last;
+        return Math.max(lo, Math.min(hi, n));
+      };
+      const maxFrames = clampInt(args?.max_frames ?? 5, 5, 1, 12, 5);
+      const maxWidth = clampInt(args?.max_width ?? cur.max_width, cur.max_width, 400, 4096, 1600);
       const question = String(args?.question ?? "").trim();
 
       let data: GifResult;
@@ -852,7 +874,7 @@ export async function apply(ctx: Context) {
         .join("｜");
       const parts = [head, `图：${outFile}`];
       try {
-        const look = await describe(ctx, cur, session, outFile, question, GIF_PROMPT);
+        const look = await describe(ctx, cur, session, outFile, question, data.animated ? GIF_PROMPT : STILL_PROMPT);
         parts.push(`图描述（${look.by}）：\n${look.text}`);
         if (look.note) parts.push(`说明：${look.note}`);
       } catch (error: any) {

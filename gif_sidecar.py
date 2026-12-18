@@ -26,6 +26,13 @@ LABEL_BG = (18, 18, 18, 205)
 LABEL_FG = (255, 208, 110, 255)
 MAX_BYTES = 25 * 1024 * 1024
 MAX_FRAMES_HARD = 3000
+#: 单帧像素上限。25 MB 的文件也能解出上亿像素的一帧，乘上抽 12 帧就是几 GB 内存。
+MAX_FRAME_PIXELS = 40 * 1000 * 1000
+#: 留下的每一帧（缩过之后）最多这么多像素。只有宽度超过 max_width 才缩的话，
+#: 竖长图（宽小、高巨大）还是能留几千万像素一帧，乘 12 照样上 GB。
+MAX_SAMPLE_PIXELS = 4 * 1000 * 1000
+#: 输出目录里自己写的 gif-*.png 最多留几张，多的从最旧的删。
+KEEP_GIF_FILES = 20
 
 
 def _font(size=15):
@@ -66,11 +73,14 @@ def _pick_indices(n_frames, want):
     return out
 
 
-def _sample(img, n_frames, want):
+def _sample(img, n_frames, want, max_width=1600):
     """顺序走一遍帧，记下被选中的那几帧和它们的开始时间（秒）。
 
     PIL 的 seek 本来就是顺序解码，直接整段走完最省事：既能拿到每帧 duration
     算出真实时间，也不用反复从头 seek。帧数上限在 main 里挡过了。
+
+    留下来的帧当场宽超过 max_width 就缩回去：拼图每格最多 640 宽，
+    单帧最多 max_width 宽，留着原尺寸只是白占内存（12 帧 × 大图能到 GB）。
     """
     targets = set(_pick_indices(n_frames, want))
     out = []
@@ -78,7 +88,16 @@ def _sample(img, n_frames, want):
     for i in range(n_frames):
         img.seek(i)
         if i in targets:
-            out.append((i, _to_rgb(img.copy()), t))
+            frame = _to_rgb(img.copy())
+            w0, h0 = frame.size
+            scale = 1.0
+            if w0 > 0:
+                scale = min(scale, max_width / float(w0))
+            if w0 > 0 and h0 > 0 and w0 * h0 > MAX_SAMPLE_PIXELS:
+                scale = min(scale, math.sqrt(MAX_SAMPLE_PIXELS / float(w0 * h0)))
+            if scale < 1.0:
+                frame = frame.resize((max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))), Image.LANCZOS)
+            out.append((i, frame, t))
         d = img.info.get("duration")
         t += (float(d) if d else 100.0) / 1000.0
     return out, t
@@ -140,6 +159,33 @@ def _pack(samples, out_path, max_width):
     return [canvas.size[0], canvas.size[1]]
 
 
+def _prune_old(out_dir, keep=KEEP_GIF_FILES):
+    """删掉自己写的旧拼图，只留最近的 keep 张。只认 gif-<数字>-<数字>.png 这种名字。"""
+    try:
+        names = []
+        for n in os.listdir(out_dir):
+            if not (n.startswith("gif-") and n.endswith(".png")):
+                continue
+            stem = n[4:-4].split("-")
+            if not (len(stem) == 2 and all(x.isascii() and x.isdigit() for x in stem)):
+                continue
+            fp = os.path.join(out_dir, n)
+            try:
+                names.append((os.path.getmtime(fp), fp))
+            except OSError:
+                continue
+        if len(names) <= keep:
+            return
+        names.sort()
+        for _m, fp in names[:len(names) - keep]:
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--path", required=True)
@@ -153,8 +199,10 @@ def main():
         sys.exit(0)
 
     src = os.path.abspath(a.path)
-    if not os.path.isfile(src):
+    if not os.path.exists(src):
         fail("文件不存在：%s" % src)
+    if not os.path.isfile(src):
+        fail("这不是一个文件（目录？）：%s" % src)
     try:
         size_bytes = os.path.getsize(src)
     except OSError as e:
@@ -172,11 +220,19 @@ def main():
     if n_frames > MAX_FRAMES_HARD:
         fail("帧数太多（%d 帧，上限 %d 帧）" % (n_frames, MAX_FRAMES_HARD))
 
+    try:
+        fw, fh = img.size
+    except Exception as e:
+        fail("读不出图片尺寸：%s" % e)
+    if fw * fh > MAX_FRAME_PIXELS:
+        fail("单帧太大（%d×%d = %.1f 百万像素，上限 %.0f 百万）" % (
+            fw, fh, fw * fh / 1e6, MAX_FRAME_PIXELS / 1e6))
+
     want = max(1, min(12, int(a.max_frames or 5)))
     max_width = max(400, min(4096, int(a.max_width or 1600)))
 
     try:
-        samples, total_t = _sample(img, n_frames, want)
+        samples, total_t = _sample(img, n_frames, want, max_width)
     except Exception as e:
         fail("抽帧失败：%s" % e)
     if not samples:
@@ -191,6 +247,7 @@ def main():
         cw, ch = _pack(samples, out, max_width)
     except Exception as e:
         fail("拼图失败：%s" % e)
+    _prune_old(a.out_dir)
 
     print(json.dumps({
         "status": "ok",
