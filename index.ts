@@ -23,6 +23,8 @@ const DEFAULTS = {
   /** 边车用哪个 Python。留空则按「配置 → WHALELIFE_PEEK_PYTHON → PATH 里的 python」找。 */
   python: "",
   script: join(HERE, "see_now_sidecar.py"),
+  /** 动图抽帧边车（see_gif 用）。 */
+  gif_script: join(HERE, "gif_sidecar.py"),
   shot_dir: join(HERE, "shots"),
   /** 抓多久，秒。 */
   seconds: 10,
@@ -240,8 +242,8 @@ const BUILTIN_PROMPT =
   "只写图上能看出来的。看不清、被遮住、或者拿不准的，就写「看不清」，不要补全，不要替界面里没出现的按钮和文字编说法。不超过 250 字。";
 
 /** 这次送图的提示词：配置里写了就用配置，{question} 会被替换成本次的问题。 */
-function buildPrompt(cfg: Config, question: string): string {
-  const custom = String(cfg.vision_prompt ?? "").trim();
+function buildPrompt(cfg: Config, question: string, promptText?: string): string {
+  const custom = String(promptText ?? cfg.vision_prompt ?? "").trim();
   const asked = question ? `另外回答这个问题：${question}` : "";
   if (!custom) return BUILTIN_PROMPT + (asked ? "\n" + asked : "");
   if (custom.includes("{question}")) return custom.split("{question}").join(question || "（这次没有额外问题）");
@@ -339,6 +341,7 @@ async function describeChat(
   cfg: Config,
   file: string,
   question: string,
+  promptText?: string,
 ): Promise<string> {
   const b64 = (await readFile(file)).toString("base64");
   const ask = (noThink: boolean) => {
@@ -350,7 +353,7 @@ async function describeChat(
         {
           role: "user",
           content: [
-            { type: "text", text: buildPrompt(cfg, question) },
+            { type: "text", text: buildPrompt(cfg, question, promptText) },
             { type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } },
           ],
         },
@@ -417,7 +420,7 @@ function vramShort(cfg: Config): string | null {
 }
 
 /** 交给本地 Ollama 看图。 */
-async function describeOllama(cfg: Config, model: string, file: string, question: string): Promise<string> {
+async function describeOllama(cfg: Config, model: string, file: string, question: string, promptText?: string): Promise<string> {
   // 放在 try 外面：显存不够不是「连不上」，别被下面的兜底包成连接错误。
   const short = vramShort(cfg);
   if (short) throw new Error(short);
@@ -430,7 +433,7 @@ async function describeOllama(cfg: Config, model: string, file: string, question
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model,
-        prompt: buildPrompt(cfg, question),
+        prompt: buildPrompt(cfg, question, promptText),
         images: [b64],
         stream: false,
         options: { temperature: 0.1 },
@@ -458,6 +461,7 @@ async function describe(
   session: any,
   file: string,
   question: string,
+  promptText?: string,
 ): Promise<{ text: string; by: string; note?: string }> {
   const chain = buildChain(ctx, cfg, session);
   if (!chain.length) throw new Error("四级都没落上，没有可用的识图模型");
@@ -466,8 +470,8 @@ async function describe(
     try {
       const text =
         leg.kind === "ollama"
-          ? await describeOllama(cfg, cfg.ollama_model, file, question)
-          : await describeChat(ctx, leg.id, cfg, file, question);
+          ? await describeOllama(cfg, cfg.ollama_model, file, question, promptText)
+          : await describeChat(ctx, leg.id, cfg, file, question, promptText);
       if (!tried.length) return { text, by: leg.label };
       ctx.logger.info(`看屏识图：换到 ${leg.label} 才成`);
       return { text, by: leg.label, note: `${tried.join("；")}；换到${leg.kind === "ollama" ? "本地" : "备用"} ${leg.label} 成了` };
@@ -476,6 +480,80 @@ async function describe(
     }
   }
   throw new Error(tried.join("；"));
+}
+
+type GifResult = {
+  status?: string;
+  message?: string;
+  path?: string;
+  frames?: number;
+  total_frames?: number;
+  animated?: boolean;
+  duration?: number;
+  size?: number[];
+};
+
+const GIF_PROMPT =
+  "这是一张动图里抽出来的几帧，按时间顺序排成格子拼在一起；每格左上角标着帧号和时间（如 #3  0.84s）。" +
+  "说清楚：这张图是什么、画面有没有在动、动的是哪一处、图里有什么文字或人物或物件。" +
+  "只写图上能看出来的。看不清、拿不准的写「看不清」，不要补全，不要编。不超过 250 字。";
+
+/** 跑一次动图边车：抽帧 + 拼图，读回它那一行 JSON。 */
+function runGifSidecar(cfg: Config, file: string, maxFrames: number, maxWidth: number): Promise<GifResult> {
+  const args = [
+    cfg.gif_script,
+    "--path", file,
+    "--max-frames", String(maxFrames),
+    "--max-width", String(maxWidth),
+    "--out-dir", String(cfg.shot_dir),
+  ];
+  return new Promise((ok, fail) => {
+    execFile(
+      resolvePython(cfg.python),
+      args,
+      {
+        cwd: HERE,
+        timeout: cfg.run_timeout_ms,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
+      },
+      (err, stdout, stderr) => {
+        if ((err as any)?.code === "ENOENT") {
+          fail(
+            new Error(
+              `没找到 Python 解释器（${resolvePython(cfg.python)}）。装一个 Python 3，或在插件设置里填解释器的完整路径（python 字段）。`,
+            ),
+          );
+          return;
+        }
+        const out = String(stdout ?? "").trim();
+        const line = out.split(/\r?\n/).filter((x) => x.trim().startsWith("{")).pop();
+        if (line) {
+          try {
+            const data = JSON.parse(line) as GifResult;
+            if (data.status === "error") {
+              fail(new Error(data.message || "动图边车报错（没给原因）"));
+              return;
+            }
+            ok(data);
+            return;
+          } catch (error: any) {
+            fail(new Error(`动图边车输出不是 JSON：${error?.message ?? error}`));
+            return;
+          }
+        }
+        const tail = String(stderr ?? "").trim().split(/\r?\n/).slice(-3).join(" / ");
+        fail(
+          new Error(
+            err
+              ? `动图边车没跑成（${(err as any)?.code ?? err?.message}）${tail ? "：" + tail : ""}`
+              : "动图边车没有任何输出",
+          ),
+        );
+      },
+    );
+  });
 }
 
 /** 旧配置迁移：以前是 vision_mode + vision_model，换成一级/二级。 */
@@ -726,6 +804,60 @@ export async function apply(ctx: Context) {
         parts.push(`图出来了但没识成：${error?.message ?? String(error)}`);
       }
       if (data.note) parts.push(`边车备注：${data.note}`);
+      return parts.join("\n");
+    },
+  });
+
+  ctx.tools.register({
+    name: "see_gif",
+    description:
+      "看一张本地动图（gif / webp）或静态图片：均匀抽最多 12 帧，拼成一张带帧号和时间标注的图，再交给识图模型描述。" +
+      "问「这张 gif 是什么」「它在动什么」「图里写了什么字」时用它。识图链和 see_now 共用同一套配置（同一组模型档位）。" +
+      "图和拼图会交给识图模型，不是留在本机——介意就别用。",
+    schema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "本地图片完整路径（gif / webp / png / jpg）" },
+        max_frames: { type: "number", description: "抽几帧，默认 5，范围 1-12" },
+        max_width: { type: "number", description: "拼图最大宽度，默认 1600，范围 400-4096" },
+        question: { type: "string", description: "想重点看什么，可省略" },
+      },
+      required: ["path"],
+    },
+    danger: cfg.tool_permission === "safe" ? "safe" : "ask",
+    run: async (args: any, session: any) => {
+      const cur = await readConfig();
+      const file = String(args?.path ?? "").trim();
+      if (!file) return "错误：没给 path（本地图片的完整路径）";
+      if (!existsSync(file)) return `错误：找不到这个文件：${file}`;
+      const maxFrames = Math.max(1, Math.min(12, Number(args?.max_frames ?? 5) || 5));
+      const maxWidth = Math.max(400, Math.min(4096, Number(args?.max_width ?? cur.max_width) || cur.max_width));
+      const question = String(args?.question ?? "").trim();
+
+      let data: GifResult;
+      try {
+        data = await runGifSidecar(cur, file, maxFrames, maxWidth);
+      } catch (error: any) {
+        return `错误：${error?.message ?? String(error)}`;
+      }
+      const outFile = String(data.path ?? "");
+      if (!outFile || !existsSync(outFile)) return "没出图：抽帧完了但拼图文件不见了";
+      const head = [
+        data.animated
+          ? `动图：共 ${data.total_frames ?? 0} 帧（${data.duration ?? 0}s），抽了 ${data.frames ?? 0} 帧`
+          : "静态图：1 帧",
+        data.size ? `${data.size[0]}×${data.size[1]}` : "",
+      ]
+        .filter(Boolean)
+        .join("｜");
+      const parts = [head, `图：${outFile}`];
+      try {
+        const look = await describe(ctx, cur, session, outFile, question, GIF_PROMPT);
+        parts.push(`图描述（${look.by}）：\n${look.text}`);
+        if (look.note) parts.push(`说明：${look.note}`);
+      } catch (error: any) {
+        parts.push(`图出来了但没识成：${error?.message ?? String(error)}`);
+      }
       return parts.join("\n");
     },
   });

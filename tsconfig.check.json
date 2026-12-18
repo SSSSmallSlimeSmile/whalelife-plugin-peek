@@ -10,7 +10,8 @@
     "lib": [
       "ES2023",
       "DOM",
-      "DOM.Iterable"
+      "DOM.Iterable",
+    "DOM.AsyncIterable"
     ],
     "types": []
   },
