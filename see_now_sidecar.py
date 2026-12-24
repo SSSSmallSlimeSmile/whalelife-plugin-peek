@@ -15,7 +15,7 @@
     --tier-lock 0          锁死一档 1-3，0 = 不锁，压过 tier-style
     --focus auto           auto / whole / content（auto：热点 8-60% 才裁）
     --max-width 1600       成品图最大宽度，超出等比缩
-    --shot-dir DIR         截图目录，默认脚本旁边的 shots
+    --shot-dir DIR         截图目录，默认脚本旁边的 data/shots
     --text-layer           UIA + OCR 认一次字（默认关，一次几百毫秒）
     --grid auto            叠坐标网格（0 关 / auto / 像素步长）
     --list                 只打印目录和依赖自检
@@ -1981,7 +1981,7 @@ def run_once(cfg: dict) -> dict:
     crop_max_h = max(120, min(4000, crop_max_h))
     shot_dir = str(cfg.get("shot_dir") or "")
     if not shot_dir:
-        shot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots")
+        shot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "shots")
     os.makedirs(shot_dir, exist_ok=True)
 
     # 锁档时抓多了也装不下，先按高度预算砍掉，省得白抓、白算一遍分。
@@ -2296,7 +2296,7 @@ def main(argv=None) -> int:
                     help="抓哪些显示器：primary 主屏 / all 全部 / 编号逗号分隔如 1,3")
     ap.add_argument("--keep-seconds", type=float, default=0.0,
                     help="截图在磁盘上留几秒，0 表示只留本次这张（下次抓屏时清掉）")
-    ap.add_argument("--pool-dir", default="", help="帧缓存池目录，留空则 shots/pool")
+    ap.add_argument("--pool-dir", default="", help="帧缓存池目录，留空则 data/shots/pool")
     ap.add_argument("--pool-ttl", type=float, default=0.0,
                     help="缓存池里的帧留多少秒，0 = 阅后即焚（不落盘）")
     ap.add_argument("--pool-max-files", type=int, default=200)
@@ -2306,7 +2306,7 @@ def main(argv=None) -> int:
                     help="只列出显示器编号和矩形，不抓屏")
     a = ap.parse_args(argv)
 
-    shot_dir = a.shot_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots")
+    shot_dir = a.shot_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "shots")
 
     if a.list:
         print(json.dumps({

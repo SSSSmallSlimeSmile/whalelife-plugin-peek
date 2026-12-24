@@ -12,7 +12,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { readFile, mkdir } from "node:fs/promises";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBody, renderPage, sanitize } from "./ui.ts";
@@ -25,7 +25,7 @@ const DEFAULTS = {
   script: join(HERE, "see_now_sidecar.py"),
   /** 动图抽帧边车（see_gif 用）。 */
   gif_script: join(HERE, "gif_sidecar.py"),
-  shot_dir: join(HERE, "shots"),
+  shot_dir: join(HERE, "data", "shots"),
   /** 抓多久，秒。 */
   seconds: 10,
   /** 一张图最多装几帧。 */
@@ -573,7 +573,46 @@ function normalizeSaved(raw: any): any {
   }
   delete out.vision_mode;
   delete out.vision_model;
+  // 0.1.11：默认出图目录从插件根下的 shots/ 挪到 data/shots/。旧配置里若存着旧默认路径，删掉，按新默认走。
+  if (typeof out.shot_dir === "string" && resolve(out.shot_dir).toLowerCase() === resolve(join(HERE, "shots")).toLowerCase()) {
+    delete out.shot_dir;
+  }
   return out;
+}
+
+/**
+ * 0.1.11 起默认出图目录从插件根下的 shots/ 挪到 data/shots/。
+ *
+ * 商店升级要先确认插件目录里每个子目录都是自己认识的，根下留着 shots/ 会拦更新
+ * （「无法确认目录归属：shots」）。启动时旧目录还在就挪进 data/shots：
+ * 目标不存在就整个改名，已存在就逐项搬、同名的留在原处不动。搬不动只记一句 warn。
+ */
+function migrateLegacyShots(target: string, warn: (msg: string) => void): void {
+  const legacy = join(HERE, "shots");
+  if (resolve(legacy) === resolve(DEFAULTS.shot_dir)) return;
+  if (resolve(target) !== resolve(DEFAULTS.shot_dir)) return;
+  if (!existsSync(legacy)) return;
+  try {
+    if (!existsSync(target)) {
+      mkdirSync(dirname(target), { recursive: true });
+      renameSync(legacy, target);
+      return;
+    }
+    mkdirSync(target, { recursive: true });
+    for (const name of readdirSync(legacy)) {
+      let to = join(target, name);
+      if (existsSync(to)) to = join(target, name + ".legacy");
+      if (existsSync(to)) continue;
+      renameSync(join(legacy, name), to);
+    }
+    try {
+      rmdirSync(legacy);
+    } catch {
+      // 还剩下的没搬走，留在原处
+    }
+  } catch (error) {
+    warn(`旧出图目录 shots/ 没搬成：${(error as Error)?.message ?? error}`);
+  }
 }
 
 /** 本地视觉那一档在用吗。旧版去读宿主 plugins.json 判断 eyes 开没开，那是别人的私有配置，不读了。 */
@@ -608,6 +647,7 @@ export async function apply(ctx: Context) {
     }
   };
 
+  migrateLegacyShots(cfg.shot_dir, (msg) => ctx.logger.warn(msg));
   try {
     await mkdir(cfg.shot_dir, { recursive: true });
   } catch {
