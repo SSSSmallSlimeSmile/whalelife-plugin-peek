@@ -675,7 +675,10 @@ export async function apply(ctx: Context) {
       const cur = await readConfig();
       const seconds = Math.max(2, Math.min(60, Number(args?.seconds ?? cur.seconds) || cur.seconds));
       const maxFrames = Math.max(1, Math.min(12, Number(args?.max_frames ?? cur.max_frames) || cur.max_frames));
-      const maxWidth = Math.max(400, Math.min(4096, Number(args?.max_width ?? cur.max_width) || cur.max_width));
+      // 取整：边车 --max-width 是 int，传 1600.5 过去 argparse 直接报错退出（see_gif 那边早有 clampInt）。
+      // 配置里被写成非数字时也回落到 1600，别把 "NaN" 递给边车。
+      const rawWidth = Number(args?.max_width ?? cur.max_width);
+      const maxWidth = Math.round(Math.max(400, Math.min(4096, Number.isFinite(rawWidth) ? rawWidth : 1600)));
       const question = String(args?.question ?? "").trim();
       // 本次调用的网格设置只影响这一次，不写回配置——下面 readConfig() 每次都是新的一份，
       // 以前就是在 reload 之后生效不出效果。

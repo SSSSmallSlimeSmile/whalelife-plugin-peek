@@ -104,8 +104,17 @@ _ALL_MONS = []
 #: 多屏的遮罩，第一次抓屏时按尺寸建一次，之后复用。
 _MON_MASK = None
 FPS = 6
-SHOT_W = 800             # 成品宽度；高度不写死，按抓到的屏的原比例算
+SHOT_W = 800             # 兜底成品宽度（没传 max_width 时用）；高度不写死，按抓到的屏的原比例算
 SHOT = (SHOT_W, 450)     # 兜底尺寸：还没抓到屏、或尺寸异常时用（16:9）
+#: 成品宽度：run_once 拿到 max_width 后改成它。以前写死 800，窗口一宽字就糊了。
+_OUT_W = SHOT_W
+
+
+def _out_w() -> int:
+    """这次成品的行宽：max_width 与抓到的原图宽取小——屏比 max_width 窄就不放大。"""
+    if _RAW_SIZE[0] and _RAW_SIZE[0] < _OUT_W:
+        return _RAW_SIZE[0]
+    return _OUT_W
 
 # ---- 判分（口径照 dsh-see-now 的 README）----
 GRID = (64, 36)
@@ -127,8 +136,7 @@ CROP_MAX = 0.55         # 变化区占全屏超过这个比例就不裁，不如
 #: 单帧裁切：变化区的宽或高窄到全屏的这个比例以下就不裁。面积小不代表形状能用——
 #: 一个细高条（侧栏在刷）和一个扁宽条（任务栏在闪）面积都可能很小，裁出来没法看。
 CROP_MIN_SIDE = 0.10
-#: 单帧裁切后的兜底封顶。形状判据没想到的情况靠它兜住，不是主力。
-CROP_MAX_W = 800
+#: 单帧裁切后的兜底封顶（宽按 max_width 走，跟成品宽度同一口径）。形状判据没想到的情况靠它兜住，不是主力。
 CROP_MAX_H = 1400
 
 # ---- 档位：分数越高，占的格子越大 ----
@@ -396,14 +404,17 @@ def _shot() -> tuple[Image.Image, np.ndarray]:
     return img, small
 
 
-def _fit_size(w: int, h: int, width: int = SHOT_W) -> tuple[int, int]:
+def _fit_size(w: int, h: int, width: int | None = None) -> tuple[int, int]:
     """按原图比例算成品尺寸：宽度固定，高度跟着比例走。
 
     原来一律缩成 SHOT（800×450），而屏多是 16:10，每一帧都被压扁约 7%；
     多帧拼图里裁出来的内容区比例更杂，压得更狠。
     """
+    if width is None:
+        width = _out_w()
     if w <= 0 or h <= 0:
         return SHOT
+    width = max(1, min(int(width), int(w)))   # 只缩不放：原图比 max_width 窄就别拉大
     return (width, max(1, int(round(width * h / float(w)))))
 
 
@@ -413,12 +424,14 @@ def _max_pack_h() -> int:
         r = _RAW_SIZE[1] / float(_RAW_SIZE[0])
     else:
         r = SHOT[1] / float(SHOT[0])
-    return max(SHOT[1], int(round(SHOT_W * r * 3)))
+    return max(SHOT[1], int(round(_out_w() * r * 3)))
 
 
 def _big(img: Image.Image) -> np.ndarray:
     """只有决定留帧了，才把它缩到装图用的尺寸。比例照原图，不压扁。"""
-    return np.asarray(img.convert("RGB").resize(_fit_size(*img.size), Image.BILINEAR), dtype=np.float32)
+    # 存 uint8：原来 float32，宽一涨内存就乘 4（12 帧 × 1600 宽 ≈ 260MB，4096 宽能到 1.5GB），
+    # 而下游 _pack / _dump_pool 都要 astype(uint8)，中间这份 float 只是白占。
+    return np.asarray(img.convert("RGB").resize(_fit_size(*img.size), Image.BILINEAR), dtype=np.uint8)
 
 
 def _score(prev: np.ndarray, cur: np.ndarray) -> float:
@@ -465,7 +478,7 @@ def _frame_limit(lock: int) -> int:
     k = max(1, min(TIER_MAX, int(lock)))
     per_row = k
     r = (_RAW_SIZE[1] / float(_RAW_SIZE[0])) if _RAW_SIZE[0] else SHOT[1] / float(SHOT[0])
-    row_h = max(1, int(round(SHOT[0] / float(k) * r)))
+    row_h = max(1, int(round(_out_w() / float(k) * r)))
     rows = max(1, _max_pack_h() // row_h)
     return max(1, min(12, per_row * rows))
 
@@ -549,7 +562,7 @@ def _fit_crop(crop: "Image.Image", max_w: int, max_h: int) -> "Image.Image":
     """
     if crop.width <= 0 or crop.height <= 0:
         return crop
-    cap_w = min(int(max_w), CROP_MAX_W)
+    cap_w = int(max_w)
     ratio = min(1.0, cap_w / float(crop.width), float(max_h) / float(crop.height))
     if ratio >= 1.0:
         return crop
@@ -581,7 +594,10 @@ def _pack(frames: list[tuple[np.ndarray, float]], out: str,
     返回 {"path", "tiers": {档号: 帧数}, "dropped", "size"}。
     """
     single = len(frames) == 1
-    row_w = SHOT[0]                       # 满宽一行（画布实际宽度是 col_w * 3，比它窄 2px）
+    row_w = _out_w()                      # 满宽一行（画布实际宽度是 col_w * 3，比它窄 2px）
+    if frames:
+        # 内容区裁过的帧可能比屏窄：行宽别超过最窄的那帧，小图不准被放大
+        row_w = max(1, min(row_w, min(int(img.shape[1]) for img, _s in frames)))
     col_w = row_w // 3                    # 一格的列宽，档位在它上面乘
     gap = 6
 
@@ -1367,7 +1383,7 @@ def _cut_focus(img: Image.Image, box):
     bottom = min(H, int(y1 * H) + CROP_PAD)
     if right - left < 160 or bottom - top < 120:
         return None
-    return np.asarray(img.convert("RGB").crop((left, top, right, bottom)), dtype=np.float32)
+    return np.asarray(img.convert("RGB").crop((left, top, right, bottom)), dtype=np.uint8)
 
 
 def _grab_run(seconds: float, max_frames: int, focus: str = "whole",
@@ -1895,7 +1911,7 @@ def run_once(cfg: dict) -> dict:
     """抓一段 → 留帧 → 装箱 / 裁变化区 → 可选认字 → 返回一份 JSON 用的字典。"""
     global _TARGET, _DIFF_LEVEL, _WIN_FALLBACK, _WIN_SCREEN, _CALIB_NOTE, _LINUX_TARGET_NOTE
     global _APP_SPEC, _APP_FALLBACK, _APP_HIT, _APP_MATCHES, _APP_HUNG
-    global _FALLBACK_ON_MISS
+    global _FALLBACK_ON_MISS, _OUT_W
     # 先清再列屏：_monitors 里就是写这条说明的地方，清在它后面等于当场抹掉。
     _CALIB_NOTE = ""
     _LINUX_TARGET_NOTE = ""
@@ -1947,8 +1963,12 @@ def run_once(cfg: dict) -> dict:
     focus = str(cfg.get("focus") or "auto")
     if focus not in ("whole", "content", "auto"):
         focus = "auto"
-    max_width = int(cfg.get("max_width") or 1600)
+    try:
+        max_width = int(float(cfg.get("max_width") or 1600))
+    except (TypeError, ValueError):
+        max_width = 1600
     max_width = max(400, min(4096, max_width))
+    _OUT_W = max_width
     try:
         crop_min_pct = float(cfg.get("crop_min_side_pct"))
     except (TypeError, ValueError):
@@ -2025,7 +2045,7 @@ def run_once(cfg: dict) -> dict:
 
     plan = None
     if crop is not None:
-        crop = _fit_crop(crop, max_width, crop_max_h)
+        crop = _fit_crop(crop, _out_w(), crop_max_h)
         crop.save(path)
         crop_note = "这张只裁了变化的区域（%d×%d），细节比整屏清楚。" % crop.size
     else:
