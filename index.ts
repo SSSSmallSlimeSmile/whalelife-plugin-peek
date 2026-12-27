@@ -1090,7 +1090,4 @@ export async function apply(ctx: Context) {
     }
   });
 
-  ctx.effect(() => () => {
-    ctx.logger.info("peek 已清理");
-  });
 }
