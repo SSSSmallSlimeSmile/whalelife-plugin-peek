@@ -1,4 +1,4 @@
-# peek · 看屏
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> peek · 看屏
 
 按**画面变化**取帧的看屏插件。抓一段屏幕，只把真正变了的帧拼成一张图，交给识图模型说一遍。
 
